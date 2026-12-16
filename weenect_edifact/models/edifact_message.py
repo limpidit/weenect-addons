@@ -30,6 +30,45 @@ class EdifactMessage(models.Model):
     message_content = fields.Text(string='Message Content')
 
     @api.model
+    def _get_configured_glns(self, message_type, receiver_field):
+        """Retourne les GLN (expéditeur, destinataire) définis dans les paramètres Edifact.
+
+        Si un paramètre est vide ou pointe vers un GLN supprimé, on reprend le GLN du
+        dernier message du même type.
+
+        :param message_type: type de message ('d01b' ou 'd96a')
+        :param receiver_field: champ de res.config.settings portant le GLN du destinataire
+        :raises UserError: si un GLN n'est ni configuré ni présent sur un message précédent
+        """
+        settings = self.env['res.config.settings']
+        get_param = self.env['ir.config_parameter'].sudo().get_param
+        last_message = self.search([('message_type', '=', message_type)], order='id desc', limit=1)
+        glns = []
+        missing = []
+        for field_name, message_field in (('sender_gln_id', 'sender_id'), (receiver_field, 'receiver_id')):
+            field = settings._fields[field_name]
+            value = get_param(field.config_parameter) or ''
+            gln_id = int(value) if value.isdigit() else False
+            gln = self.env['res.partner.id_number'].browse(gln_id).exists()
+            if not gln and last_message[message_field]:
+                gln = last_message[message_field]
+                _logger.warning(
+                    "EDIFACT : paramètre %s non configuré, reprise du GLN %s du message %s.",
+                    field.config_parameter, gln.name, last_message.name,
+                )
+            if not gln:
+                missing.append(f"{field.string} ({field.config_parameter})")
+            glns.append(gln)
+        if missing:
+            raise UserError(_(
+                "Impossible de créer le message EDIFACT, paramètre non configuré : %s.\n"
+                "À renseigner dans les paramètres de Facturation / Comptabilité, section Edifact, "
+                "ou dans les paramètres système (Paramètres > Technique).",
+                ", ".join(missing),
+            ))
+        return glns
+
+    @api.model
     def cron_generate_sagaflor_edifact_message(self):
         existing_in_progress_message = self.search([
             ('state', 'in', ['draft', 'linked']), ('message_type', '=', 'd96a')
@@ -37,13 +76,12 @@ class EdifactMessage(models.Model):
         if existing_in_progress_message:
             existing_in_progress_message.link_moves()
         else:
-            sender_id = self.env['ir.config_parameter'].sudo().get_param('weenect_edifact.sender_gln'),
-            receiver_id = self.env['ir.config_parameter'].sudo().get_param('weenect_edifact.sagaflor_gln')
+            sender, receiver = self._get_configured_glns('d96a', 'sagaflor_gln_id')
             new_message = self.create({
                 'name': f"Sagaflor_Message_{fields.Date.today().strftime('%Y%m%d')}",
                 'message_type': 'd96a',
-                'sender_id': sender_id,
-                'receiver_id': receiver_id,
+                'sender_id': sender.id,
+                'receiver_id': receiver.id,
             })
             new_message.link_moves()
         _logger.info(f"Created EDIFACT message for Sagaflor.")
@@ -56,13 +94,12 @@ class EdifactMessage(models.Model):
         if existing_in_progress_message:
             existing_in_progress_message.link_moves()
         else:
-            sender_id = self.env['ir.config_parameter'].sudo().get_param('weenect_edifact.sender_gln')
-            receiver_id = self.env['ir.config_parameter'].sudo().get_param('weenect_edifact.futterhaus_gln')
+            sender, receiver = self._get_configured_glns('d01b', 'futterhaus_gln_id')
             new_message = self.create({
                 'name': f"Futterhaus_Message_{fields.Date.today().strftime('%Y%m%d')}",
                 'message_type': 'd01b',
-                'sender_id': sender_id,
-                'receiver_id': receiver_id,
+                'sender_id': sender.id,
+                'receiver_id': receiver.id,
             })
             new_message.link_moves()
         _logger.info("EDIFACT Futterhaus : message créé avec les factures de la semaine.")
